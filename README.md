@@ -64,19 +64,23 @@ npm run build            # production build
 
 Real `.env` files are git-ignored; only `.env.example` is committed.
 
-## Seeding & doctor login
-`npm run seed` upserts 4 doctors (one with `isAvailable: false`) and one doctor account, linked to its Doctor profile. Re-running creates no duplicates.
+## Seeding & doctor logins
+`npm run seed` upserts the 4 doctors and gives **each** doctor their own login, linked to their Doctor profile through `Doctor.userId`. It is safe to re-run: doctors are matched by name and users by email, so nothing is duplicated and existing specialization/fee/availability are kept. It prints the database name and every doctor with their login, so you can confirm what is actually in the DB.
 
-| Doctor | Specialization | Fee | Available |
-|---|---|---|---|
-| Anita Sharma | Cardiology | ₹800 | yes (has a login) |
-| Rahul Mehta | Dermatology | ₹500 | yes |
-| Priya Patel | Pediatrics | ₹400 | yes |
-| Vikram Desai | Orthopedics | ₹1000 | **no** |
+| Doctor | Specialization | Fee | Available | Login email |
+|---|---|---|---|---|
+| Anita Sharma | Cardiology | ₹800 | yes | `doctor@medislot.dev` |
+| Rahul Mehta | Dermatology | ₹500 | yes | `rahul.mehta@medislot.dev` |
+| Priya Patel | Pediatrics | ₹400 | yes | `priya.patel@medislot.dev` |
+| Vikram Desai | Orthopedics | ₹1000 | **no** | `vikram.desai@medislot.dev` |
 
-**Development-only doctor credentials:** `doctor@medislot.dev` / `Doctor@123` (override with `SEED_DOCTOR_EMAIL` / `SEED_DOCTOR_PASSWORD` in `backend/.env` before seeding). Patients register from the login page; the register endpoint always assigns role `patient`.
+**Development-only password for all four:** `Doctor@123` (override with `SEED_DOCTOR_PASSWORD` in `backend/.env` before the first seed; existing accounts keep their password). Patients register from the login page.
 
-**Design note — `userId` on Doctor:** the exam schema has no link between a doctor's login (User) and their Doctor profile, so "a doctor may only update their own profile/appointments" cannot be enforced. I added `Doctor.userId` (ref User, unique, sparse). `PATCH /doctors/:id` and `PATCH /appointments/:id/status` compare the caller's profile to the target and return 403 otherwise.
+**Doctors cannot self-register.** `POST /auth/register` always assigns role `patient` and ignores any role sent. Doctor accounts exist only because the seed script (an admin-run operation) creates them with role `doctor`; the seed refuses to convert an existing non-doctor account.
+
+**Design note — `userId` on Doctor:** the exam schema has no link between a doctor's login (User) and their Doctor profile, so ownership cannot be enforced. I added `Doctor.userId` (ref User) with a unique **partial** index (only when `userId` is an ObjectId), so profiles with a missing or null link never collide with each other. Every doctor endpoint finds the caller's profile through `userId` and returns 403 for anything that is not theirs.
+
+**Doctor dashboard (`/doctor`):** lists the logged-in doctor's appointments (patient name/phone/email, date, slot, visit type, status), upcoming ones first, with one button per row that advances to the next status and then refreshes the list, plus the availability toggle. After login, doctors land on `/doctor` and patients on `/book`; doctors opening patient pages are redirected to `/doctor`.
 
 ## API endpoints (`/api/v1`)
 | Method | Endpoint | Access |
@@ -87,8 +91,9 @@ Real `.env` files are git-ignored; only `.env.example` is committed.
 | PATCH | /doctors/:id | Doctor (own profile) — toggles `isAvailable`, invalidates cache |
 | POST | /appointments | Patient |
 | GET | /appointments/my | Patient |
+| GET | /appointments/doctor | Doctor (own appointments, patient details populated, upcoming first) |
 | PATCH | /appointments/:id/cancel | Owner only |
-| PATCH | /appointments/:id/status | Doctor (own appointments) — moves to the next status |
+| PATCH | /appointments/:id/status | Doctor (own appointments) — moves to the next status (`{ "status": "<next>" }` or empty body) |
 
 `:id` accepts the Mongo `_id` or the `appointmentNo`. Errors are always `{ success: false, message }`.
 
@@ -101,10 +106,10 @@ Resources have their own URIs (`/doctors`, `/appointments/my`) and the API uses 
 ## Lazy loading — main bundle size (`npm run build`)
 | Build | Main JS bundle | gzip | Separate chunk |
 |---|---|---|---|
-| Before (DoctorPanel imported statically) | 269.27 kB | 85.24 kB | none |
-| After (`React.lazy` + `Suspense`) | 269.60 kB | 85.58 kB | `DoctorPanel-*.js` 1.72 kB (0.87 kB gzip) |
+| Before (DoctorPanel imported statically) | 271.16 kB | 85.60 kB | none |
+| After (`React.lazy` + `Suspense`) | 269.77 kB | 85.60 kB | `DoctorPanel-*.js` 3.38 kB (1.35 kB gzip) |
 
-Measured with Vite 8 in my environment; re-run both builds on your machine and replace the numbers if they differ. **Interpretation:** the main bundle did not shrink, because DoctorPanel is a very small component and the lazy-loading plumbing adds a few hundred bytes. The benefit is structural: the panel now ships as its own chunk that only doctors download, and the saving grows with the size of the lazy page.
+Measured with Vite 8 after the doctor dashboard was added; re-run both builds on your machine and replace the numbers if they differ. **Interpretation:** the main bundle shrinks by about 1.4 kB because the dashboard now ships as its own chunk that only doctors download; the gzip size of the main bundle is unchanged at this scale, and the saving grows with the size of the lazy page.
 
 **Capturing the Network evidence (Slow 3G):** `npm run build && npm run preview` → open `http://localhost:4173` → DevTools (F12) → Network → throttling **Slow 3G**, tick *Disable cache* → log in as the doctor → watch `DoctorPanel-*.js` appear only when `/doctor` opens. Screenshot with the Name/Time columns visible. (Logging in as a patient shows that no `DoctorPanel` request is made.)
 
@@ -135,7 +140,7 @@ The `start` line prints synchronously inside `emit`, the response is sent right 
 `node-cache` and the `EventEmitter` live in each process's memory, so each instance has its own copy of the doctor cache (a PATCH on one instance leaves the others serving stale availability) and reminders only fire on the instance that took the request (lost if it crashes); replace them with a shared **Redis** cache and a durable queue/broker (BullMQ/RabbitMQ/Kafka). The `findOne` clash check is check-then-insert, so two instances can both see the slot free and both insert; the **unique partial index** on `{ doctorId, date, timeSlot }` makes MongoDB reject the second write atomically. Moving state (cache, events, locks) out of instance memory into Redis, a queue and the database is what keeps each instance stateless, so any instance can serve any request and instances can be added or killed freely.
 
 ## Testing
-Automated (server running, DB seeded): `cd backend && node scripts/smoke-test.js` — 40 checks covering auth, validation, fees, 409/race, cancel/rebook, status order, ownership 403s, cache MISS/HIT/invalidation. Manual: use Postman/Thunder Client with `Authorization: Bearer <token>` from `/auth/login`.
+Automated (server running, DB seeded): `cd backend && node scripts/smoke-test.js` — 60 checks covering auth, validation, fees, 409/race, cancel/rebook, status order, ownership 403s, cache MISS/HIT/invalidation, individual doctor logins, the doctor appointment list (own data only, sorting, no password leak) and cross-doctor/cross-role rejection. Manual: use Postman/Thunder Client with `Authorization: Bearer <token>` from `/auth/login`.
 
 ## Evidence screenshot checklist
 - [ ] 1. MyAppointmentsPage: cards, status badges, both filters
